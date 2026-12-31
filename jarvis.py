@@ -1,3 +1,5 @@
+import json
+import math
 import os
 import queue
 import re
@@ -6,9 +8,10 @@ import subprocess
 import sys
 import tempfile
 import threading
-import wave
+from datetime import datetime
 
 import customtkinter as ctk
+import edge_tts
 from google import genai
 from dotenv import load_dotenv
 
@@ -24,18 +27,25 @@ if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY not found in .env file!")
 
 MODEL = "gemini-3.5-flash-lite"
-MAX_HISTORY = 9  # odd: window always starts with a user message
-VOICE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voices", "en_GB-alan-medium.onnx")
+MAX_HISTORY = 19  # odd: window always starts with a user message
+VOICE = "en-GB-RyanNeural"  # list others: edge-tts --list-voices
 SYSTEM = (
     "You are Jarvis, a calm voice assistant. Your replies are spoken aloud. "
     "Answer in one to three short sentences, plain text, no markdown. "
-    "Give detail or code only when asked. You cannot control the computer yet; say so if asked."
+    "Give detail or code only when asked. You cannot control the computer yet; say so if asked. "
+    "Slang and jokes never change facts. "
+    "Never invent news or recent events; without search results, say you do not know.\n\n"
 )
+PERSONA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.txt")
+if os.path.exists(PERSONA_FILE):
+    with open(PERSONA_FILE, encoding="utf-8") as f:
+        SYSTEM += f.read()
 
 # ---------------- Voice Function ----------------
 voice_enabled = True
 speech_queue = queue.Queue()
 player = None
+speaking = False  # read by the animation
 
 def clean_for_speech(text):
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links: keep label
@@ -44,26 +54,22 @@ def clean_for_speech(text):
     return re.sub(r"[*`_|#]+", " ", text).strip()
 
 def speech_worker():
-    global player
-    try:
-        from piper_tts import PiperVoice
-        voice = PiperVoice.load(VOICE_FILE)
-    except Exception as e:
-        print(f"Voice disabled: {e}")
-        return
+    global player, speaking
     while True:
         text = speech_queue.get()
         if not voice_enabled:
             continue
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-                with wave.open(f.name, "wb") as wav:
-                    voice.synthesize_wav(text, wav)
+            with tempfile.NamedTemporaryFile(suffix=".mp3") as f:
+                edge_tts.Communicate(text, VOICE).save_sync(f.name)
                 if voice_enabled:
-                    player = subprocess.Popen(["aplay", "-q", f.name])
+                    player = subprocess.Popen(["mpg123", "-q", f.name])
+                    speaking = True
                     player.wait()
         except Exception as e:
             print(f"Voice error: {e}")
+        finally:
+            speaking = False
 
 def speak(text):
     text = clean_for_speech(text)
@@ -77,7 +83,38 @@ def stop_speech():
         player.terminate()
 
 # ---------------- Context Memory ----------------
-history = []
+CHAT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chats")
+CURRENT_CHAT = os.path.join(CHAT_DIR, "current.json")
+
+def load_history():
+    try:
+        with open(CURRENT_CHAT, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        print(f"Chat file unreadable, kept as .bad: {e}")
+        os.replace(CURRENT_CHAT, CURRENT_CHAT + ".bad")
+        return []
+
+def save_history():
+    os.makedirs(CHAT_DIR, exist_ok=True)
+    with open(CURRENT_CHAT + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=1)
+    os.replace(CURRENT_CHAT + ".tmp", CURRENT_CHAT)
+
+def export_chat():
+    if not history:
+        return None
+    os.makedirs(CHAT_DIR, exist_ok=True)
+    path = os.path.join(CHAT_DIR, f"chat-{datetime.now():%Y%m%d-%H%M%S}.md")
+    with open(path, "w", encoding="utf-8") as f:
+        for turn in history:
+            name = "You" if turn["role"] == "user" else "Jarvis"
+            f.write(f"**{name}:** {turn['parts'][0]['text']}\n\n")
+    return path
+
+history = load_history()
 
 # ---------------- Gemini SDK Client ----------------
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -111,55 +148,84 @@ def wiki_answer(query):
     summary = " ".join(re.split(r"(?<=[.!?])\s+(?=[A-Z])", intro)[:2])
     return summary, page["fullurl"]
 
+# ---------------- Live Questions ----------------
+LIVE = re.compile(r"\b(today|tonight|yesterday|latest|current|news|updates?|score|happen(s|ed)?|controversy|weather|price)\b", re.I)
+
+search_enabled = True  # turned off after first failure (free keys have no quota)
+NO_SEARCH = (
+    "\nLive search is unavailable. For recent events, say you cannot check live, "
+    "then share what you know and call it possibly outdated."
+)
+
 # ---------------- Fetch AI Response ----------------
 ui_queue = queue.Queue()
 
 def fetch_response(query):
+    global search_enabled
     history.append({"role": "user", "parts": [{"text": query}]})
     ui_queue.put(("user", query))
-    answer, pending, in_code = "", "", False
+    answer = ""
 
-    def say(segment):
-        nonlocal in_code
-        if segment.lstrip().startswith("```"):
-            in_code = not in_code
-        elif not in_code:
-            speak(segment)
-
+    source, summary = "AI", ""
     try:
+        contents = history[-MAX_HISTORY:]
         found = wiki_answer(query)
         if found:
             summary, url = found
-            ui_queue.put(("answer", f"{summary}\n\nSource: Wikipedia {url}"))
-            speak(summary)
-            history.append({"role": "model", "parts": [{"text": summary}]})
-            return
+            source = f"Wikipedia {url}"
+            # Facts from Wikipedia, wording from the persona
+            contents = contents[:-1] + [{"role": "user", "parts": [{"text":
+                f"{query}\n\nAnswer using only these facts:\n{summary}"}]}]
 
-        for chunk in client.models.generate_content_stream(
-            model=MODEL, contents=history[-MAX_HISTORY:],
-            config={"system_instruction": SYSTEM},
-        ):
-            piece = chunk.text or ""
-            answer += piece
-            pending += piece
-            ui_queue.put(("answer", f"{answer}\n\nSource: AI"))
+        config = {"system_instruction": SYSTEM + f"\nNow: {datetime.now():%A %d %B %Y, %H:%M}."}
+        if not found and LIVE.search(query):
+            if search_enabled:
+                config["tools"] = [{"google_search": {}}]
+                source = "AI + Google Search"
+            else:
+                config["system_instruction"] += NO_SEARCH
+                source = "AI, no live search"
 
-            # Speak finished sentences while the rest is still arriving
-            *segments, pending = re.split(r"(?<=[.!?])\s+|\n", pending)
-            for segment in segments:
-                say(segment)
+        def stream():
+            nonlocal answer
+            for chunk in client.models.generate_content_stream(
+                model=MODEL, contents=contents, config=config,
+            ):
+                answer += chunk.text or ""
+                ui_queue.put(("answer", f"{answer}\n\nSource: {source}"))
+
+        try:
+            stream()
+        except Exception as e:
+            if "tools" not in config or answer:
+                raise
+            print(f"Live search off: {str(e)[:80]}")
+            search_enabled = False
+            del config["tools"]
+            config["system_instruction"] += NO_SEARCH
+            source = "AI, no live search"
+            stream()
 
         if not answer.strip():
             raise ValueError("empty response")
 
-        say(pending)
+        speak(re.sub(r"```.*?```", "", answer, flags=re.S))  # one piece: smoother
         history.append({"role": "model", "parts": [{"text": answer}]})
 
     except Exception as e:
-        history.pop()  # keep user/model turns alternating
-        ui_queue.put(("answer", f"{answer}\n\nAn error occurred: {e}"))
+        if summary and not answer:  # AI down: still give the Wikipedia facts
+            ui_queue.put(("answer", f"{summary}\n\nSource: {source}"))
+            speak(summary)
+            history.append({"role": "model", "parts": [{"text": summary}]})
+        else:
+            history.pop()  # keep user/model turns alternating
+            ui_queue.put(("answer", f"{answer}\n\nAn error occurred: {e}"))
 
     finally:
+        try:
+            save_history()
+        except OSError as e:
+            print(f"Save failed: {e}")
         ui_queue.put(("done", ""))
 
 # ---------------- Voice Input ----------------
@@ -201,6 +267,73 @@ def toggle_mic(event=None):
             ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", recording_file]
         )
         btn_mic.configure(text="Stop")
+
+# ---------------- Animation ----------------
+STATES = {  # label, colour, pulse speed
+    "idle": ("Ready", "#3aa7ff", 0.04),
+    "listening": ("Listening", "#ff5c7a", 0.18),
+    "thinking": ("Thinking", "#b388ff", 0.12),
+    "speaking": ("Speaking", "#3dffd0", 0.25),
+}
+phase = 0.0
+
+def animate():
+    global phase
+    state = "listening" if recorder else "speaking" if speaking else "thinking" if busy else "idle"
+    label, colour, speed = STATES[state]
+    phase += speed
+    cx, cy = orb.winfo_width() / 2, 95
+    beat = math.sin(phase)
+    orb.delete("all")
+    for i, base in enumerate((72, 58, 44)):  # rings
+        r = base + beat * (4 + i * 2)
+        orb.create_oval(cx - r, cy - r, cx + r, cy + r, outline=colour, width=1)
+    for i in range(3):  # rotating arcs
+        r = 82 + i * 7
+        orb.create_arc(cx - r, cy - r, cx + r, cy + r, style="arc", outline=colour, width=2,
+                       start=(phase * 40 * (-1) ** i + i * 120) % 360, extent=55)
+    core = 24 + beat * (8 if state == "speaking" else 3)
+    orb.create_oval(cx - core, cy - core, cx + core, cy + core, fill=colour, outline="")
+    if state in ("speaking", "listening"):  # sound bars
+        for side in (-1, 1):
+            for i in range(12):
+                x = cx + side * (125 + i * 11)
+                h = 4 + abs(math.sin(phase * 2 + i * 0.7)) * (34 - i * 2)
+                orb.create_line(x, cy - h / 2, x, cy + h / 2, fill=colour, width=4, capstyle="round")
+    orb.create_text(cx, 192, text=label, fill=colour, font=("Ubuntu", 12))
+    root.after(33, animate)
+
+# ---------------- Chat buttons ----------------
+def show_note(text):
+    box.configure(state="normal")
+    box.insert("end", text + "\n\n", "note")
+    box.see("end")
+    box.configure(state="disabled")
+
+def show_history():
+    box.configure(state="normal")
+    for turn in history:
+        user = turn["role"] == "user"
+        box.insert("end", "You\n" if user else "Jarvis\n", "you" if user else "jarvis")
+        render_markdown(box, turn["parts"][0]["text"])
+        box.insert("end", "\n")
+    box.see("end")
+    box.configure(state="disabled")
+
+def save_chat():
+    path = export_chat()
+    show_note(f"Saved: {path}" if path else "Nothing to save yet.")
+
+def new_chat():
+    if busy:
+        return
+    stop_speech()
+    export_chat()  # old chat is kept as a file
+    history.clear()
+    save_history()
+    box.configure(state="normal")
+    box.delete("1.0", "end")
+    box.configure(state="disabled")
 
 # ---------------- GUI ----------------
 busy = False
@@ -303,8 +436,18 @@ ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
 
 root = ctk.CTk()
-root.title("AI Gemini Jarvis")
-root.geometry("900x650")
+root.title("J.A.R.V.I.S")
+root.geometry("900x760")
+root.configure(fg_color="#070b14")
+
+top = ctk.CTkFrame(root, fg_color="transparent")
+top.pack(fill="x", padx=10, pady=(8, 0))
+ctk.CTkLabel(top, text="J.A.R.V.I.S", font=("Ubuntu", 18, "bold"), text_color="#3aa7ff").pack(side="left")
+ctk.CTkButton(top, text="New chat", width=90, command=new_chat, fg_color="#132038").pack(side="right", padx=4)
+ctk.CTkButton(top, text="Save chat", width=90, command=save_chat, fg_color="#132038").pack(side="right", padx=4)
+
+orb = ctk.CTkCanvas(root, height=208, bg="#070b14", highlightthickness=0)
+orb.pack(fill="x", padx=10)
 
 input_frame = ctk.CTkFrame(root, height=80)
 input_frame.pack(side='bottom', fill='x', padx=10, pady=10)
@@ -324,7 +467,9 @@ output_text.pack(padx=10, pady=(10,0), fill='both', expand=True)
 output_text.configure(state='disabled')
 
 # Plain Tk text widget inside CTkTextbox: needed for font tags
+output_text.configure(fg_color="#0d1424")
 box = output_text._textbox
+box.tag_configure("note", font=("Ubuntu", 11), foreground="#7d8aa5")
 box.configure(font=("Ubuntu", 13), spacing1=2, spacing3=2, padx=8)
 box.tag_configure("you", font=("Ubuntu", 12, "bold"), foreground="#8ab4f8")
 box.tag_configure("jarvis", font=("Ubuntu", 12, "bold"), foreground="#81c995")
@@ -337,5 +482,7 @@ btn_mic.pack(side='left', padx=5, pady=10)
 root.bind("<F2>", toggle_mic)
 
 threading.Thread(target=speech_worker, daemon=True).start()
+show_history()
+animate()
 poll_ui()
 root.mainloop()

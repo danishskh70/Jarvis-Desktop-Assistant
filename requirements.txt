@@ -1,4 +1,4 @@
 customtkinter
-pyttsx3
+edge-tts
 google-genai
 python-dotenv
