@@ -257,7 +257,7 @@ def toggle_mic(event=None):
         recorder.send_signal(signal.SIGINT)
         recorder.wait()
         recorder = None
-        btn_mic.configure(text="Talk", state="disabled")
+        btn_mic.configure(text="TALK", state="disabled")
         threading.Thread(target=transcribe, daemon=True).start()
     elif not busy:
         stop_speech()  # mic must not hear Jarvis
@@ -266,42 +266,93 @@ def toggle_mic(event=None):
         recorder = subprocess.Popen(
             ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", recording_file]
         )
-        btn_mic.configure(text="Stop")
+        btn_mic.configure(text="STOP")
 
-# ---------------- Animation ----------------
-STATES = {  # label, colour, pulse speed
-    "idle": ("Ready", "#3aa7ff", 0.04),
-    "listening": ("Listening", "#ff5c7a", 0.18),
-    "thinking": ("Thinking", "#b388ff", 0.12),
-    "speaking": ("Speaking", "#3dffd0", 0.25),
+# ---------------- HUD ----------------
+BG, PANEL, LINE, DIM = "#02060d", "#061221", "#123a55", "#7fa6bd"
+CYAN, TEXT = "#00e5ff", "#d9f6ff"
+MONO = "Ubuntu Mono"
+STATES = {  # label, colour, speed
+    "idle": ("STANDING BY", CYAN, 0.03),
+    "listening": ("LISTENING", "#ff4d6d", 0.16),
+    "thinking": ("PROCESSING", "#b794ff", 0.14),
+    "speaking": ("SPEAKING", "#2fffc4", 0.22),
 }
 phase = 0.0
+calm = False  # MOTION button: still picture for those who prefer less movement
+
+def mix(colour, amount):
+    """Blend colour into the background: cheap glow and transparency."""
+    a, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5)), (int(BG[i:i + 2], 16) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(x * amount + y * (1 - amount)):02x}" for x, y in zip(a, b))
+
+def ring(cx, cy, r, **kw):
+    orb.create_oval(cx - r, cy - r, cx + r, cy + r, **kw)
+
+def arc(cx, cy, r, start, extent, colour, width):
+    orb.create_arc(cx - r, cy - r, cx + r, cy + r, style="arc", start=start % 360,
+                   extent=extent, outline=colour, width=width)
 
 def animate():
     global phase
     state = "listening" if recorder else "speaking" if speaking else "thinking" if busy else "idle"
     label, colour, speed = STATES[state]
-    phase += speed
-    cx, cy = orb.winfo_width() / 2, 95
-    beat = math.sin(phase)
+    phase += 0 if calm else speed
+    w, h = orb.winfo_width(), 250
+    cx, cy = w / 2, 112
+    beat = math.sin(phase * 2)
+    turn = phase * 40
     orb.delete("all")
-    for i, base in enumerate((72, 58, 44)):  # rings
-        r = base + beat * (4 + i * 2)
-        orb.create_oval(cx - r, cy - r, cx + r, cy + r, outline=colour, width=1)
-    for i in range(3):  # rotating arcs
-        r = 82 + i * 7
-        orb.create_arc(cx - r, cy - r, cx + r, cy + r, style="arc", outline=colour, width=2,
-                       start=(phase * 40 * (-1) ** i + i * 120) % 360, extent=55)
+
+    for x in range(int(cx) % 40, w, 40):  # grid
+        orb.create_line(x, 0, x, h, fill=mix(CYAN, 0.05))
+    for y in range(12, h, 40):
+        orb.create_line(0, y, w, y, fill=mix(CYAN, 0.05))
+    for x, y, dx, dy in ((4, 4, 1, 1), (w - 4, 4, -1, 1), (4, h - 4, 1, -1), (w - 4, h - 4, -1, -1)):
+        orb.create_line(x + 26 * dx, y, x, y, x, y + 26 * dy, fill=CYAN, width=2)
+
+    for i in range(72):  # tick ring
+        a = math.radians(i * 5 + turn * 0.2)
+        inner = 92 if i % 6 == 0 else 97
+        orb.create_line(cx + inner * math.cos(a), cy + inner * math.sin(a),
+                        cx + 102 * math.cos(a), cy + 102 * math.sin(a),
+                        fill=colour if i % 6 == 0 else mix(colour, 0.4))
+    for i in range(3):
+        arc(cx, cy, 84, turn + i * 120, 70, mix(colour, 0.25), 7)  # glow
+        arc(cx, cy, 84, turn + i * 120, 70, colour, 2)
+    for i in range(2):
+        arc(cx, cy, 70, -turn * 1.6 + i * 180, 110, mix(colour, 0.7), 1)
+    ring(cx, cy, 56, outline=mix(colour, 0.5), dash=(2, 6))
+    if state == "thinking":  # radar sweep
+        for i in range(10):
+            arc(cx, cy, 42, -turn * 3 + i * 9, 10, mix(colour, 1 - i / 10), 14)
     core = 24 + beat * (8 if state == "speaking" else 3)
-    orb.create_oval(cx - core, cy - core, cx + core, cy + core, fill=colour, outline="")
-    if state in ("speaking", "listening"):  # sound bars
-        for side in (-1, 1):
-            for i in range(12):
-                x = cx + side * (125 + i * 11)
-                h = 4 + abs(math.sin(phase * 2 + i * 0.7)) * (34 - i * 2)
-                orb.create_line(x, cy - h / 2, x, cy + h / 2, fill=colour, width=4, capstyle="round")
-    orb.create_text(cx, 192, text=label, fill=colour, font=("Ubuntu", 12))
-    root.after(33, animate)
+    for grow, amount in ((18, 0.08), (12, 0.16), (6, 0.32)):
+        ring(cx, cy, core + grow, fill="", outline=mix(colour, amount), width=6)
+    ring(cx, cy, core, fill=mix(colour, 0.85), outline=colour, width=2)
+    ring(cx, cy, core * 0.4, fill=TEXT, outline="")
+
+    active = state in ("speaking", "listening")
+    for side in (-1, 1):  # waveform
+        for i in range(20):
+            x = cx + side * (125 + i * 10)
+            size = 3 + (abs(math.sin(phase * 3 + i * 0.6)) * (44 - i * 2) if active else 0)
+            orb.create_line(x, cy - size / 2, x, cy + size / 2, fill=mix(colour, 1 - i / 24), width=3)
+
+    orb.create_text(cx, 236, text=label, fill=colour, font=(MONO, 14, "bold"))
+    for x, anchor, lines in (
+        (18, "w", (f"MODEL  {MODEL.upper()}", f"TURNS  {len(history) // 2:03d}")),
+        (w - 18, "e", (f"VOICE  {'ON' if voice_enabled else 'OFF'}", f"SEARCH {'ON' if search_enabled else 'OFF'}")),
+    ):
+        for n, line in enumerate(lines):
+            orb.create_text(x, 24 + n * 18, text=line, anchor=anchor, fill=DIM, font=(MONO, 11))
+    clock.configure(text=f"{datetime.now():%a %d %b  %H:%M:%S}".upper())
+    root.after(250 if calm else 40 if state != "idle" else 80, animate)
+
+def toggle_motion():
+    global calm
+    calm = not calm
+    btn_motion.configure(text="MOTION OFF" if calm else "MOTION ON")
 
 # ---------------- Chat buttons ----------------
 def show_note(text):
@@ -314,7 +365,7 @@ def show_history():
     box.configure(state="normal")
     for turn in history:
         user = turn["role"] == "user"
-        box.insert("end", "You\n" if user else "Jarvis\n", "you" if user else "jarvis")
+        box.insert("end", "> YOU\n" if user else "> JARVIS\n", "you" if user else "jarvis")
         render_markdown(box, turn["parts"][0]["text"])
         box.insert("end", "\n")
     box.see("end")
@@ -387,9 +438,9 @@ def poll_ui():
                 on_submit()
         elif kind == "user":
             box.configure(state="normal")
-            box.insert("end", "You\n", "you")
+            box.insert("end", "> YOU\n", "you")
             box.insert("end", text + "\n\n")
-            box.insert("end", "Jarvis\n", "jarvis")
+            box.insert("end", "> JARVIS\n", "jarvis")
             box.mark_set("answer", "end-1c")
             box.mark_gravity("answer", "left")
             box.see("end")
@@ -430,56 +481,79 @@ def toggle_voice():
     voice_enabled = not voice_enabled
     if not voice_enabled:
         stop_speech()
-    btn_voice.configure(text="🔊" if voice_enabled else "🔇")
+    btn_voice.configure(text="VOICE ON" if voice_enabled else "VOICE OFF")
 
 ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("dark-blue")
 
 root = ctk.CTk()
 root.title("J.A.R.V.I.S")
-root.geometry("900x760")
-root.configure(fg_color="#070b14")
+root.geometry("940x820")
+root.minsize(760, 640)
+root.configure(fg_color=BG)
+
+def hud_button(parent, text, command, width=100):
+    """Outlined, labelled, 44px tall, reachable with Tab and Enter."""
+    button = ctk.CTkButton(parent, text=text, command=command, width=width, height=44,
+                           corner_radius=2, border_width=1, border_color=LINE, fg_color=PANEL,
+                           hover_color="#0c2a44", text_color=CYAN, font=(MONO, 14, "bold"))
+    button._canvas.configure(takefocus=1)
+    button.bind("<FocusIn>", lambda e: button.configure(border_color=TEXT))
+    button.bind("<FocusOut>", lambda e: button.configure(border_color=LINE))
+    for key in ("<Return>", "<space>"):
+        button.bind(key, lambda e: button.invoke())
+    return button
 
 top = ctk.CTkFrame(root, fg_color="transparent")
-top.pack(fill="x", padx=10, pady=(8, 0))
-ctk.CTkLabel(top, text="J.A.R.V.I.S", font=("Ubuntu", 18, "bold"), text_color="#3aa7ff").pack(side="left")
-ctk.CTkButton(top, text="New chat", width=90, command=new_chat, fg_color="#132038").pack(side="right", padx=4)
-ctk.CTkButton(top, text="Save chat", width=90, command=save_chat, fg_color="#132038").pack(side="right", padx=4)
+top.pack(fill="x", padx=14, pady=(10, 4))
+ctk.CTkLabel(top, text="J.A.R.V.I.S", font=(MONO, 24, "bold"), text_color=CYAN).pack(side="left")
+clock = ctk.CTkLabel(top, text="", font=(MONO, 13), text_color=DIM)
+clock.pack(side="left", padx=16)
+hud_button(top, "NEW CHAT", new_chat).pack(side="right", padx=(6, 0))
+hud_button(top, "SAVE CHAT", save_chat).pack(side="right", padx=(6, 0))
+btn_motion = hud_button(top, "MOTION ON", toggle_motion, 110)
+btn_motion.pack(side="right")
 
-orb = ctk.CTkCanvas(root, height=208, bg="#070b14", highlightthickness=0)
-orb.pack(fill="x", padx=10)
+orb = ctk.CTkCanvas(root, height=250, bg=BG, highlightthickness=0)
+orb.pack(fill="x", padx=14)
 
-input_frame = ctk.CTkFrame(root, height=80)
-input_frame.pack(side='bottom', fill='x', padx=10, pady=10)
+input_frame = ctk.CTkFrame(root, fg_color="transparent")
+input_frame.pack(side="bottom", fill="x", padx=14, pady=(0, 4))
+hint = ctk.CTkLabel(root, text="ENTER send   F2 talk   ESC silence", font=(MONO, 12), text_color=DIM)
+hint.pack(side="bottom", before=input_frame, pady=(0, 6))
 
-entry = ctk.CTkEntry(input_frame, placeholder_text="Ask Jarvis anything...", width=560, height=45, corner_radius=20)
-entry.pack(side='left', padx=(10,5), pady=10)
+# Buttons pack first so a narrow window shrinks the input, not the buttons
+btn_voice = hud_button(input_frame, "VOICE ON", toggle_voice, 110)
+btn_voice.pack(side="right", padx=(8, 0), pady=8)
+btn_mic = hud_button(input_frame, "TALK", toggle_mic, 90)
+btn_mic.pack(side="right", padx=(8, 0), pady=8)
+submit_btn = hud_button(input_frame, "SEND", on_submit, 90)
+submit_btn.pack(side="right", padx=(8, 0), pady=8)
+entry = ctk.CTkEntry(input_frame, placeholder_text="Speak or type a command...", height=44,
+                     corner_radius=2, border_width=1, border_color=LINE, fg_color=PANEL,
+                     text_color=TEXT, placeholder_text_color=DIM, font=("Ubuntu", 15))
+entry.pack(side="left", fill="x", expand=True, pady=8)
 entry.bind("<Return>", on_submit)
+entry.bind("<FocusIn>", lambda e: entry.configure(border_color=CYAN))
+entry.bind("<FocusOut>", lambda e: entry.configure(border_color=LINE))
 
-submit_btn = ctk.CTkButton(input_frame, text="Ask", width=80, height=45, corner_radius=20, command=on_submit)
-submit_btn.pack(side='left', padx=5, pady=10)
-
-btn_voice = ctk.CTkButton(input_frame, text="🔊", width=60, height=45, corner_radius=20, command=toggle_voice)
-btn_voice.pack(side='left', padx=5, pady=10)
-
-output_text = ctk.CTkTextbox(root, height=35, width=105, wrap="word")
-output_text.pack(padx=10, pady=(10,0), fill='both', expand=True)
-output_text.configure(state='disabled')
+output_text = ctk.CTkTextbox(root, wrap="word", fg_color=PANEL, text_color=TEXT, corner_radius=2,
+                             border_width=1, border_color=LINE, scrollbar_button_color=LINE)
+output_text.pack(padx=14, pady=(8, 0), fill="both", expand=True)
+output_text.configure(state="disabled")
 
 # Plain Tk text widget inside CTkTextbox: needed for font tags
-output_text.configure(fg_color="#0d1424")
 box = output_text._textbox
-box.tag_configure("note", font=("Ubuntu", 11), foreground="#7d8aa5")
-box.configure(font=("Ubuntu", 13), spacing1=2, spacing3=2, padx=8)
-box.tag_configure("you", font=("Ubuntu", 12, "bold"), foreground="#8ab4f8")
-box.tag_configure("jarvis", font=("Ubuntu", 12, "bold"), foreground="#81c995")
-box.tag_configure("heading", font=("Ubuntu", 16, "bold"), spacing1=8)
-box.tag_configure("bold", font=("Ubuntu", 13, "bold"))
-box.tag_configure("code", font=("Ubuntu Mono", 13), background="#111111", foreground="#e8e8e8")
+box.configure(font=("Ubuntu", 14), spacing1=3, spacing3=3, padx=12)
+box.tag_configure("note", font=(MONO, 12), foreground=DIM)
+box.tag_configure("you", font=(MONO, 13, "bold"), foreground="#8fbcff")
+box.tag_configure("jarvis", font=(MONO, 13, "bold"), foreground=CYAN)
+box.tag_configure("heading", font=("Ubuntu", 17, "bold"), spacing1=8)
+box.tag_configure("bold", font=("Ubuntu", 14, "bold"))
+box.tag_configure("code", font=(MONO, 14), background="#000000", foreground="#2fffc4")
 
-btn_mic = ctk.CTkButton(input_frame, text="Talk", width=80, height=45, corner_radius=20, command=toggle_mic)
-btn_mic.pack(side='left', padx=5, pady=10)
 root.bind("<F2>", toggle_mic)
+root.bind("<Escape>", lambda e: stop_speech())
+entry.focus_set()
 
 threading.Thread(target=speech_worker, daemon=True).start()
 show_history()
